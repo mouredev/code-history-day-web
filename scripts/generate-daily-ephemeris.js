@@ -91,6 +91,14 @@ async function generateEphemeris(targetDate) {
 
 Busca un evento histórico relacionado con programación, software, lenguajes, frameworks o tecnología que haya ocurrido un ${day} de ${getMonthName(month)} de cualquier año.
 
+Criterios de selección:
+- Prioriza eventos centrados en el desarrollo de software: creación o primera versión pública de lenguajes de programación, compiladores, frameworks, librerías, editores, sistemas de control de versiones, bases de datos o sistemas operativos; hitos de la ingeniería de software y el open source; publicaciones o premios relevantes (como el Premio Turing); nacimientos o logros de figuras clave de la programación.
+- Antes de elegir, considera varios candidatos y quédate con el más relevante para un público de programadores. Un evento sobre productos de consumo, servicios web, negocios o mercados no es válido si existe un candidato fiable sobre programación para esa fecha.
+- Usa eventos de tecnología general solo como último recurso.
+- Evita eventos menores como actualizaciones de mantenimiento, versiones menores de productos o anuncios poco relevantes.
+- Elige solo eventos cuya fecha exacta (día y mes) sea fiable y esté bien documentada. Si dudas de la fecha, elige otro evento.
+- La descripción debe ser breve (1-2 frases), precisa y explicar por qué el hito fue importante.
+
 Responde SOLO en formato JSON:
 {
     "event": "Descripción del evento en español",
@@ -115,7 +123,7 @@ Ejemplo:
                 'Content-Type': 'application/json',
             }
         }, {
-            model: 'gpt-5',
+            model: 'gpt-6.2-sol',
             messages: [
                 {
                     role: 'system',
@@ -127,8 +135,9 @@ Ejemplo:
                 }
             ],
             verbosity: 'medium',
-            reasoning_effort: 'minimal',
-            max_completion_tokens: 600,
+            reasoning_effort: 'medium',
+            max_completion_tokens: 2000,
+            response_format: { type: 'json_object' },
         });
 
         if (response.status !== 200) {

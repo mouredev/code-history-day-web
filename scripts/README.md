@@ -118,8 +118,13 @@ const TECH_KEYWORDS = [
 - Umbral de similitud: 80%
 
 ### 5. Sistema de Reintentos
-- Máximo 3 intentos por generación
-- Cada intento usa un prompt diferente
+- Hasta 3 intentos de generación con OpenAI (el primero con razonamiento `medium`, los siguientes con `low`), configurables en `GENERATION_ATTEMPTS`
+- Se reintenta ante respuestas vacías, JSON inválido o incompleto, timeouts y errores transitorios (429/5xx)
+- Con credenciales inválidas (401/403) o modelo no disponible (404) no se reintenta
+- La inserción en Supabase se reintenta ante fallos de red y errores 429/5xx
+
+### 6. Último Recurso sin OpenAI
+Si ningún intento devuelve una efeméride válida, se reutiliza la del mismo día y mes del año anterior más reciente guardado en Supabase. El workflow termina en verde, pero muestra el aviso **"Efeméride reutilizada"** para que revises la causa. Solo falla si tampoco existe una efeméride anterior para ese día.
 
 ## 📈 Monitoreo y Logs
 
@@ -154,6 +159,14 @@ export OPENAI_API_KEY=sk-tu-api-key
 export SUPABASE_URL=https://tu-proyecto.supabase.co
 export SUPABASE_SERVICE_KEY=tu-service-key
 ```
+
+### Error: "No se recibió contenido de OpenAI"
+El mensaje incluye el `finish_reason` y los tokens de razonamiento consumidos:
+- `finish_reason: length` indica que el modelo agotó `max_completion_tokens` razonando antes de escribir la respuesta. Sube `MAX_COMPLETION_TOKENS` o baja el `reasoning_effort` en `GENERATION_ATTEMPTS`
+- El script reintenta automáticamente y, si no lo consigue, reutiliza la efeméride de un año anterior
+
+### Aviso: "Efeméride reutilizada"
+OpenAI no generó la efeméride y se ha publicado la de un año anterior. Revisa en el log los errores de cada intento: lo más habitual es un modelo retirado (`404 model_not_found`), en cuyo caso hay que actualizar `GENERATION_ATTEMPTS`.
 
 ### Error: "Failed to insert into database"
 - Verificar que la tabla `ephemerides` existe

@@ -18,6 +18,25 @@ const http = require('http')
 const SUPABASE_URL = process.env.SUPABASE_URL
 const SUPABASE_SERVICE_KEY = process.env.SUPABASE_SERVICE_KEY || process.env.SUPABASE_ANON_KEY
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY
+const OPENAI_BASE_URL = (process.env.OPENAI_BASE_URL || 'https://api.openai.com/v1').replace(/\/+$/, '')
+
+// Los tokens de razonamiento cuentan contra max_completion_tokens: con un límite bajo,
+// el modelo puede agotarlo razonando y devolver una respuesta vacía.
+const MAX_COMPLETION_TOKENS = 16000
+
+// Configuración de cada intento de generación, en orden
+const GENERATION_ATTEMPTS = [
+    { model: 'gpt-6.2-sol', reasoning_effort: 'medium' },
+    { model: 'gpt-6.2-sol', reasoning_effort: 'low' },
+    { model: 'gpt-6.2-sol', reasoning_effort: 'low' },
+]
+
+const INSERT_ATTEMPTS = 3
+const RETRY_DELAY_MS = 5000
+const OPENAI_TIMEOUT_MS = 180000
+const SUPABASE_TIMEOUT_MS = 30000
+
+const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms))
 
 if (!OPENAI_API_KEY) {
     console.error('❌ Error: OPENAI_API_KEY no está configurada')
@@ -50,6 +69,7 @@ function makeRequest(url, options = {}, data = null) {
 
         const req = lib.request(reqOptions, (res) => {
             let body = ''
+            res.on('error', reject)
             res.on('data', chunk => body += chunk)
             res.on('end', () => {
                 try {
@@ -62,6 +82,12 @@ function makeRequest(url, options = {}, data = null) {
         })
 
         req.on('error', reject)
+
+        if (options.timeout) {
+            req.setTimeout(options.timeout, () => {
+                req.destroy(new Error(`Tiempo de espera agotado tras ${options.timeout / 1000}s`))
+            })
+        }
 
         if (data) {
             req.write(typeof data === 'string' ? data : JSON.stringify(data))
@@ -78,6 +104,85 @@ function getMonthName(month) {
         'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'
     ]
     return months[month - 1]
+}
+
+// Función que hace una petición a OpenAI y devuelve la efeméride validada (lanza un error si no es válida)
+async function requestEphemeris(prompt, { model, reasoning_effort }) {
+    const response = await makeRequest(`${OPENAI_BASE_URL}/chat/completions`, {
+        method: 'POST',
+        headers: {
+            'Authorization': `Bearer ${OPENAI_API_KEY}`,
+            'Content-Type': 'application/json',
+        },
+        timeout: OPENAI_TIMEOUT_MS,
+    }, {
+        model,
+        messages: [
+            {
+                role: 'system',
+                content: 'Eres un experto en historia de la programación y tecnología. Generas efemérides educativas sobre eventos históricos relacionados con desarrollo de software, lenguajes de programación, frameworks, empresas tecnológicas y hitos importantes en la informática o el desarrollo de software. Respondes siempre en formato JSON válido.'
+            },
+            {
+                role: 'user',
+                content: prompt
+            }
+        ],
+        verbosity: 'medium',
+        reasoning_effort,
+        max_completion_tokens: MAX_COMPLETION_TOKENS,
+        response_format: { type: 'json_object' },
+    })
+
+    if (response.status !== 200) {
+        const error = new Error(`Error de OpenAI: ${response.status} ${JSON.stringify(response.data)}`)
+        error.status = response.status
+        throw error
+    }
+
+    const choice = response.data.choices?.[0]
+    const content = choice?.message?.content
+
+    if (!content) {
+        const details = [
+            `finish_reason: ${choice?.finish_reason ?? 'desconocido'}`,
+            `tokens de razonamiento: ${response.data.usage?.completion_tokens_details?.reasoning_tokens ?? 'n/d'}`,
+        ]
+        if (choice?.message?.refusal) {
+            details.push(`refusal: ${choice.message.refusal}`)
+        }
+        throw new Error(`No se recibió contenido de OpenAI (${details.join(', ')})`)
+    }
+
+    // Limpiar la respuesta y extraer JSON si está en un bloque de código
+    let cleanContent = content.trim()
+
+    // Si la respuesta está en un bloque de código markdown, extraer el contenido
+    if (cleanContent.startsWith('```json') || cleanContent.startsWith('```')) {
+        const lines = cleanContent.split('\n')
+        const startIndex = lines.findIndex(line => line.startsWith('```'))
+        const endIndex = lines.findIndex((line, index) => index > startIndex && line.trim() === '```')
+
+        if (startIndex !== -1 && endIndex !== -1) {
+            cleanContent = lines.slice(startIndex + 1, endIndex).join('\n').trim()
+        }
+    }
+
+    // Parsear la respuesta JSON
+    const ephemeris = JSON.parse(cleanContent)
+
+    // Verificar si la IA reportó que no encontró evento verificable
+    if (ephemeris.error) {
+        throw new Error(`La IA no encontró un evento verificable: ${ephemeris.error}`)
+    }
+
+    // Validar que la respuesta tenga la estructura correcta
+    if (!ephemeris.event || !ephemeris.historicalYear || !ephemeris.historicalMonth || !ephemeris.historicalDay) {
+        throw new Error('Respuesta de IA incompleta')
+    }
+
+    // Nota: Permitimos flexibilidad en las fechas para generar contenido educativo
+
+    return ephemeris
 }
 
 // Función para generar efeméride usando OpenAI
@@ -115,75 +220,66 @@ Ejemplo:
     "historicalDay": 25
 }`
 
+    const unavailableModels = new Set()
+    let failures = 0
+
+    for (const [index, attempt] of GENERATION_ATTEMPTS.entries()) {
+        if (unavailableModels.has(attempt.model)) continue
+        if (failures > 0) await sleep(RETRY_DELAY_MS)
+
+        try {
+            const ephemeris = await requestEphemeris(prompt, attempt)
+            console.log(`✅ Efeméride generada: ${ephemeris.event.substring(0, 100)}...`)
+            return ephemeris
+        } catch (error) {
+            failures++
+            console.error(`❌ Intento ${index + 1}/${GENERATION_ATTEMPTS.length} (${attempt.model}, razonamiento ${attempt.reasoning_effort}) fallido: ${error.message}`)
+
+            // Credenciales inválidas o modelo no disponible: repetir la misma petición no cambia el resultado
+            if (error.status === 401 || error.status === 403) break
+            if (error.status === 404) unavailableModels.add(attempt.model)
+        }
+    }
+
+    return null
+}
+
+// Función para recuperar la efeméride del mismo día de un año anterior
+async function findPreviousEphemeris(targetDate) {
+    const day = targetDate.getDate()
+    const month = targetDate.getMonth() + 1
+
     try {
-        const response = await makeRequest('https://api.openai.com/v1/chat/completions', {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${OPENAI_API_KEY}`,
-                'Content-Type': 'application/json',
-            }
-        }, {
-            model: 'gpt-6.2-sol',
-            messages: [
-                {
-                    role: 'system',
-                    content: 'Eres un experto en historia de la programación y tecnología. Generas efemérides educativas sobre eventos históricos relacionados con desarrollo de software, lenguajes de programación, frameworks, empresas tecnológicas y hitos importantes en la informática o el desarrollo de software. Respondes siempre en formato JSON válido.'
+        const response = await makeRequest(
+            `${SUPABASE_URL}/rest/v1/ephemerides?day=eq.${day}&month=eq.${month}&order=year.desc&limit=1`,
+            {
+                headers: {
+                    'apikey': SUPABASE_SERVICE_KEY,
+                    'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
                 },
-                {
-                    role: 'user',
-                    content: prompt
-                }
-            ],
-            verbosity: 'medium',
-            reasoning_effort: 'medium',
-            max_completion_tokens: 2000,
-            response_format: { type: 'json_object' },
-        });
-
-        if (response.status !== 200) {
-            throw new Error(`Error de OpenAI: ${response.status} ${JSON.stringify(response.data)}`)
-        }
-
-        const content = response.data.choices[0]?.message?.content
-
-        if (!content) {
-            throw new Error('No se recibió contenido de OpenAI')
-        }
-
-        // Limpiar la respuesta y extraer JSON si está en un bloque de código
-        let cleanContent = content.trim()
-
-        // Si la respuesta está en un bloque de código markdown, extraer el contenido
-        if (cleanContent.startsWith('```json') || cleanContent.startsWith('```')) {
-            const lines = cleanContent.split('\n')
-            const startIndex = lines.findIndex(line => line.startsWith('```'))
-            const endIndex = lines.findIndex((line, index) => index > startIndex && line.trim() === '```')
-
-            if (startIndex !== -1 && endIndex !== -1) {
-                cleanContent = lines.slice(startIndex + 1, endIndex).join('\n').trim()
+                timeout: SUPABASE_TIMEOUT_MS,
             }
+        )
+
+        if (response.status !== 200 || !Array.isArray(response.data)) {
+            throw new Error(`Error consultando Supabase: ${response.status} ${JSON.stringify(response.data)}`)
         }
 
-        // Parsear la respuesta JSON
-        const ephemeris = JSON.parse(cleanContent)
+        const previous = response.data[0]
 
-        // Verificar si la IA reportó que no encontró evento verificable
-        if (ephemeris.error) {
-            console.log(`⚠️ IA reportó: ${ephemeris.error}`)
+        if (!previous?.event) {
             return null
         }
 
-        // Validar que la respuesta tenga la estructura correcta
-        if (!ephemeris.event || !ephemeris.historicalYear || !ephemeris.historicalMonth || !ephemeris.historicalDay) {
-            throw new Error('Respuesta de IA incompleta')
+        console.log(`♻️ Efeméride recuperada del año ${previous.year}: ${previous.event.substring(0, 100)}...`)
+        return {
+            event: previous.event,
+            historicalYear: previous.historical_year ?? null,
+            historicalMonth: previous.historical_month ?? null,
+            historicalDay: previous.historical_day ?? null,
         }
-
-        // Nota: Permitimos flexibilidad en las fechas para generar contenido educativo
-
-        console.log(`✅ Efeméride generada: ${ephemeris.event.substring(0, 100)}...`)
-        return ephemeris
     } catch (error) {
-        console.error('❌ Error generando efeméride:', error.message)
+        console.error('❌ Error recuperando efeméride de un año anterior:', error.message)
         return null
     }
 }
@@ -197,7 +293,8 @@ async function checkExistingEphemeris(displayDate) {
                 headers: {
                     'apikey': SUPABASE_SERVICE_KEY,
                     'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
-                }
+                },
+                timeout: SUPABASE_TIMEOUT_MS,
             }
         )
 
@@ -229,26 +326,38 @@ async function insertEphemeris(targetDate, ephemerisData) {
 
     console.log(`💾 Insertando efeméride en la base de datos...`)
 
-    try {
-        const response = await makeRequest(`${SUPABASE_URL}/rest/v1/ephemerides`, {
-            method: 'POST',
-            headers: {
-                'apikey': SUPABASE_SERVICE_KEY,
-                'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
-                'Content-Type': 'application/json',
-                'Prefer': 'return=representation',
+    for (let attempt = 1; attempt <= INSERT_ATTEMPTS; attempt++) {
+        try {
+            const response = await makeRequest(`${SUPABASE_URL}/rest/v1/ephemerides`, {
+                method: 'POST',
+                headers: {
+                    'apikey': SUPABASE_SERVICE_KEY,
+                    'Authorization': `Bearer ${SUPABASE_SERVICE_KEY}`,
+                    'Content-Type': 'application/json',
+                    'Prefer': 'return=representation',
+                },
+                timeout: SUPABASE_TIMEOUT_MS,
+            }, ephemerisRecord)
+
+            if (response.status !== 201) {
+                const error = new Error(`Error insertando en Supabase: ${response.status} ${JSON.stringify(response.data)}`)
+                error.status = response.status
+                throw error
             }
-        }, ephemerisRecord)
 
-        if (response.status !== 201) {
-            throw new Error(`Error insertando en Supabase: ${response.status} ${JSON.stringify(response.data)}`)
+            console.log(`✅ Efeméride insertada exitosamente para ${displayDate}`)
+            return response.data[0]
+        } catch (error) {
+            console.error(`❌ Error insertando efeméride (intento ${attempt}/${INSERT_ATTEMPTS}):`, error.message)
+
+            // Solo se reintentan fallos de red y errores transitorios del servidor
+            const transient = !error.status || error.status === 429 || error.status >= 500
+            if (!transient || attempt === INSERT_ATTEMPTS) {
+                throw error
+            }
+
+            await sleep(RETRY_DELAY_MS)
         }
-
-        console.log(`✅ Efeméride insertada exitosamente para ${displayDate}`)
-        return response.data[0]
-    } catch (error) {
-        console.error('❌ Error insertando efeméride:', error.message)
-        throw error
     }
 }
 
@@ -287,7 +396,18 @@ async function main() {
         }
 
         // Generar nueva efeméride
-        const ephemerisData = await generateEphemeris(targetDate)
+        let ephemerisData = await generateEphemeris(targetDate)
+
+        // Último recurso: reutilizar la efeméride del mismo día de un año anterior
+        if (!ephemerisData) {
+            console.log('♻️ OpenAI no generó la efeméride. Buscando la del mismo día de un año anterior...')
+            ephemerisData = await findPreviousEphemeris(targetDate)
+
+            if (ephemerisData) {
+                const warning = `OpenAI no generó la efeméride para ${displayDate}; se reutiliza la de un año anterior. Revisa los errores de los intentos.`
+                console.log(process.env.GITHUB_ACTIONS ? `::warning title=Efeméride reutilizada::${warning}` : `⚠️ ${warning}`)
+            }
+        }
 
         if (!ephemerisData) {
             console.error('❌ No se pudo generar la efeméride')
